@@ -53,7 +53,7 @@ const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
 const D2R=Math.PI/180;
 
 /* ================= Einstellungen ================= */
-const defaults={size:1,dist:1,off:0,fov:70,mode:'flat',anchor:'world',dwell:1.2,slide:0,stereo:true,angle:180,lens:0};
+const defaults={size:1,dist:1,off:0,fov:70,mode:'flat',anchor:'world',dwell:1.2,slide:0,stereo:true,angle:180,lens:0,loop:true};
 let S=Object.assign({},defaults);
 try{Object.assign(S,JSON.parse(localStorage.getItem('vrv')||'{}'));}catch(e){}
 const save=()=>{try{localStorage.setItem('vrv',JSON.stringify(S));}catch(e){}};
@@ -251,6 +251,8 @@ const changed=()=>{save();hudDirty=true;};
 const fmt=t=>{if(!isFinite(t))return '–';t=Math.max(0,Math.floor(t));const m=Math.floor(t/60),s2=t%60;return m+':'+(s2<10?'0':'')+s2;};
 function seek(d){if(!vid)return;vid.currentTime=clamp(vid.currentTime+d,0,Math.max(0,(vid.duration||0)-0.2));lastVT=-1;hudDirty=true;}
 function togglePlay(){if(!vid)return;if(vid.paused||vid.ended){if(vid.ended)vid.currentTime=0;vid.play().catch(()=>{});}else vid.pause();hudDirty=true;}
+function applyLoop(){if(vid)vid.loop=S.loop&&!S.slide;}
+function toggleLoop(){S.loop=!S.loop;applyLoop();changed();}
 function toggleMute(){if(!vid)return;vid.muted=!vid.muted;needSound=false;hudDirty=true;}
 function buildButtons(){
   const B=[],sph=S.mode!=='flat',m180=S.mode==='180',vi=isVideo&&vid;
@@ -258,18 +260,19 @@ function buildButtons(){
   const tw=208,st=228,ty=100,th=96;
   add(40,ty,tw,th,'◀ Zurück',()=>showPhoto(idx-1));
   add(40+st,ty,tw,th,'Weiter ▶',()=>showPhoto(idx+1));
-  add(40+2*st,ty,tw,th,'Diashow: '+(S.slide?S.slide+' s':'aus'),()=>{const o=[0,4,8,15];S.slide=o[(o.indexOf(S.slide)+1)%o.length];lastSlide=performance.now();changed();});
+  add(40+2*st,ty,tw,th,'Diashow: '+(S.slide?S.slide+' s':'aus'),()=>{const o=[0,4,8,15];S.slide=o[(o.indexOf(S.slide)+1)%o.length];lastSlide=performance.now();applyLoop();changed();});
   add(40+3*st,ty,tw,th,'3D: '+(S.stereo?'an':'aus'),()=>{S.stereo=!S.stereo;changed();});
   add(40+4*st,ty,tw,th,'Zentrieren (3 s)',()=>{closeMenu();startCountdown(3);});
   let ry=206;
   if(vi){
-    const vw=170,vs=190,vy=206,vh=84;
+    const vw=140,vs=160,vy=206,vh=84;
     add(40,vy,vw,vh,'−60 s',()=>seek(-60),{rep:1});
     add(40+vs,vy,vw,vh,'−10 s',()=>seek(-10),{rep:1});
     add(40+2*vs,vy,vw,vh,vid.paused?'▶ Play':'⏸ Pause',()=>togglePlay());
     add(40+3*vs,vy,vw,vh,'+10 s',()=>seek(10),{rep:1});
     add(40+4*vs,vy,vw,vh,'+60 s',()=>seek(60),{rep:1});
     add(40+5*vs,vy,vw,vh,'Ton: '+(vid.muted?'aus':'an'),()=>toggleMute());
+    add(40+6*vs,vy,vw,vh,S.slide?'Loop: –':'Loop: '+(S.loop?'an':'aus'),()=>toggleLoop(),{dis:!!S.slide});
     ry=302;}
   const rows=[['Größe',()=>Math.round(S.size*100)+' %','size',sph],['Abstand',()=>S.dist.toFixed(2)+' m','dist',sph],
     ['Versatz',()=>(S.off>0?'+':'')+(S.off*100).toFixed(1)+' %','off',false],['Sichtfeld',()=>Math.round(S.fov)+'°','fov',false],
@@ -387,7 +390,7 @@ function newVideoTex(){
   gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
   return t;}
 async function playVideo(blob,tok){
-  const v=getVid();curUrl=URL.createObjectURL(blob);v.src=curUrl;v.muted=false;
+  const v=getVid();curUrl=URL.createObjectURL(blob);v.src=curUrl;v.muted=false;v.loop=S.loop&&!S.slide;
   await new Promise((res,rej)=>{v.onloadedmetadata=res;v.onerror=()=>rej(new Error('Video'));});
   if(tok!==loadTok)return;
   if(tex)gl.deleteTexture(tex);
