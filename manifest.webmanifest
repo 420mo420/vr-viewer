@@ -1,6 +1,6 @@
 {
-  "name": "VR Viewer",
-  "short_name": "VR Viewer",
+  "name": "Stundenrechner",
+  "short_name": "Stundenrechner",
   "start_url": ".",
   "scope": ".",
   "display": "standalone",

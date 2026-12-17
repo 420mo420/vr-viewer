@@ -6,15 +6,15 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="VR Viewer">
+<meta name="apple-mobile-web-app-title" content="Stundenrechner">
 <meta name="theme-color" content="#000000">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
-<title>VR Viewer</title>
+<title>Stundenrechner</title>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;height:100%;background:#0b0d12;color:#e8ecf4;font:16px -apple-system,Helvetica,Arial,sans-serif;overscroll-behavior:none}
-#lib{max-width:640px;margin:0 auto;padding:max(20px,env(safe-area-inset-top)) 18px 40px}
+#lib{display:none}#lib,#calc{max-width:640px;margin:0 auto;padding:max(20px,env(safe-area-inset-top)) 18px 40px}
 h1{margin:8px 0 2px;font-size:28px}
 .hint{color:#8b93a6;margin:0 0 18px;font-size:14px}
 .card{background:#171b24;border:1px solid #232a38;border-radius:16px;padding:14px;margin:0 0 12px}
@@ -26,6 +26,18 @@ button.go{background:#2f7cf6;color:#fff;font-weight:600}
 button.del{color:#ff8b8b}
 button:active{opacity:.7}
 #newAlbum{width:100%;padding:15px;background:#1d2330;font-weight:600}
+#calc{display:block;color:#1d2430}
+body.cl{background:#f2f4f7;color:#1d2430}
+#calc h1{color:#1d2430}#calc .hint{color:#6b7385}
+#calc .row{display:grid;grid-template-columns:44px 1fr 1fr 1fr;gap:8px;align-items:center;margin:0 0 8px}
+#calc .row.hd{color:#6b7385;font-size:13px;margin-bottom:4px}
+#calc input{width:100%;font:inherit;padding:11px 10px;border:1px solid #cfd5df;border-radius:10px;background:#fff;color:#1d2430}
+#calc .wage{display:flex;gap:8px;margin:14px 0}
+#calc .wage label{flex:1;font-size:13px;color:#6b7385}
+#calc button{background:#e3e7ee;color:#1d2430}
+#calc button.go{background:#0f8f7a;color:#fff;width:100%;padding:14px;margin-top:6px;font-weight:600}
+#res{margin:16px 2px;font-size:18px;line-height:1.6}
+.lk{display:flex;gap:8px;margin-top:14px}
 #msg{margin:14px 2px;color:#ffd479;min-height:20px;font-size:14px}
 .empty{color:#8b93a6;padding:10px 2px}
 #foot{margin-top:24px;color:#59617a;font-size:12px;line-height:1.5}
@@ -33,13 +45,25 @@ button:active{opacity:.7}
 #rot{position:fixed;inset:0;background:#000;color:#fff;display:none;align-items:center;justify-content:center;font-size:22px;text-align:center;padding:30px;z-index:5}
 </style>
 </head>
-<body>
+<body class="cl">
+<div id="calc">
+  <h1>Stundenrechner</h1>
+  <p class="hint">Arbeitszeiten eintragen und zusammenrechnen.</p>
+  <div class="row hd"><span></span><span>Beginn</span><span>Ende</span><span>Pause (Min)</span></div>
+  <div id="rows"></div>
+  <button id="addRow">+ Zeile</button>
+  <div class="wage"><label>Stundenlohn (€)<input id="wage" inputmode="decimal" placeholder="15,00"></label>
+  <label>Notiz / Auftrag<input id="note" placeholder="optional"></label></div>
+  <button class="go" id="calcGo">Berechnen</button>
+  <div id="res"></div>
+</div>
 <div id="lib">
   <h1>VR Viewer</h1>
   <p class="hint">Alles bleibt auf diesem Gerät. Es wird nichts hochgeladen.</p>
   <div id="albums"></div>
   <button id="newAlbum">+ Neuer Ordner</button>
   <div id="msg"></div>
+  <div class="lk"><button id="toCalc">Zum Rechner</button><button id="chCode">Code ändern</button></div>
   <div id="foot"></div>
 </div>
 <input type="file" id="picker" multiple accept="image/*,video/*" hidden>
@@ -500,11 +524,52 @@ async function startVR(albumId){
   toast('Menü: Taste drücken oder nach unten schauen',4500);
   showPhoto(0);}
 function stopVR(){
-  active=false;menuOpen=false;canvas.style.display='none';$('#rot').style.display='none';$('#lib').style.display='block';
+  active=false;menuOpen=false;canvas.style.display='none';$('#rot').style.display='none';$('#lib').style.display='block';document.body.classList.remove('cl');
   try{if(document.fullscreenElement)document.exitFullscreen();}catch(e){}
   try{if(wl)wl.release();}catch(e){}
   stopVideo();
   renderLib();}
+
+
+/* ================= Rechner / Tarnung ================= */
+const sha=async t=>[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode('vrv|'+t)))].map(b=>b.toString(16).padStart(2,'0')).join('');
+function addRow(){const r=document.createElement('div');r.className='row';const n=$('#rows').children.length+1;
+  r.innerHTML='<span>'+n+'</span><input placeholder="08:00"><input placeholder="16:30"><input inputmode="numeric" placeholder="30">';$('#rows').appendChild(r);}
+for(let i=0;i<5;i++)addRow();
+$('#addRow').onclick=addRow;
+function tmin(t){const m=/^(\d{1,2})[:.](\d{2})$/.exec(t)||/^(\d{1,2})$/.exec(t);if(!m)return NaN;return +m[1]*60+(m[2]?+m[2]:0);}
+const fmtH=m=>Math.floor(m/60)+':'+String(Math.round(m%60)).padStart(2,'0');
+function showLib(){$('#calc').style.display='none';document.body.classList.remove('cl');$('#lib').style.display='block';document.title='VR Viewer';}
+function lockApp(){if(active)stopVR();$('#lib').style.display='none';$('#calc').style.display='block';document.body.classList.add('cl');document.title='Stundenrechner';
+  document.querySelectorAll('#calc input').forEach(i=>i.value='');$('#res').textContent='';}
+$('#calcGo').onclick=async()=>{
+  const vals=[...document.querySelectorAll('#calc input')].map(i=>i.value.trim()).filter(Boolean);
+  const cand=vals.filter(v=>/^\d{6}$/.test(v));
+  if(cand.length){
+    const stored=localStorage.getItem('vrc');
+    if(!stored){if(confirm('Diese Zahl als Code festlegen?')){localStorage.setItem('vrc',await sha(cand[0]));showLib();return;}}
+    else for(const c of cand){if(await sha(c)===stored){showLib();return;}}
+  }
+  let tot=0,bad=false;
+  for(const r of $('#rows').children){const [a,b,c]=[...r.querySelectorAll('input')].map(i=>i.value.trim());
+    if(!a&&!b&&!c)continue;const x=tmin(a),y=tmin(b),p=c?+c.replace(',','.'):0;
+    if(isNaN(x)||isNaN(y)||isNaN(p)){bad=true;continue;}
+    let d=y-x;if(d<0)d+=1440;tot+=Math.max(0,d-p);}
+  const w=parseFloat($('#wage').value.replace(',','.'));
+  let h='Gesamt: <b>'+fmtH(tot)+' Std.</b>';if(!isNaN(w))h+='<br>Lohn: <b>'+(tot/60*w).toFixed(2).replace('.',',')+' €</b>';
+  if(bad)h+='<br><span style="color:#c0392b;font-size:14px">Einige Zeilen konnten nicht gelesen werden (Format 08:00).</span>';
+  $('#res').innerHTML=h;};
+$('#toCalc').onclick=lockApp;
+$('#chCode').onclick=async()=>{const c=prompt('Neuer 6-stelliger Code:');if(c===null)return;
+  if(!/^\d{6}$/.test(c.trim())){msg('Der Code muss aus genau 6 Ziffern bestehen.');return;}
+  localStorage.setItem('vrc',await sha(c.trim()));msg('Code geändert.');};
+let picking=false;
+$('#picker').addEventListener('click',()=>{picking=true;});
+$('#picker').addEventListener('change',()=>{setTimeout(()=>picking=false,1500);});
+$('#picker').addEventListener('cancel',()=>{picking=false;});
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState==='hidden'){if(!picking)lockApp();}
+  else if(picking)setTimeout(()=>picking=false,3000);});
 
 /* ================= Eingabe ================= */
 let pd=null,holdT=null,hintT=null;
