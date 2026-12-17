@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="VR Viewer">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>VR Viewer</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#0b0d12;color:#e8ecf4;font:16px -apple-system,Helvetica,Arial,sans-serif;overscroll-behavior:none}
+#lib{max-width:640px;margin:0 auto;padding:max(20px,env(safe-area-inset-top)) 18px 40px}
+h1{margin:8px 0 2px;font-size:28px}
+.hint{color:#8b93a6;margin:0 0 18px;font-size:14px}
+.card{background:#171b24;border:1px solid #232a38;border-radius:16px;padding:14px;margin:0 0 12px}
+.card .t{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px;gap:10px}
+.card .t b{font-size:18px;word-break:break-word}.card .t span{color:#8b93a6;font-size:14px;white-space:nowrap}
+.card .b{display:flex;gap:8px;flex-wrap:wrap}
+button{font:inherit;border:0;border-radius:12px;padding:11px 16px;background:#252c3b;color:#e8ecf4}
+button.go{background:#2f7cf6;color:#fff;font-weight:600}
+button.del{color:#ff8b8b}
+button:active{opacity:.7}
+#newAlbum{width:100%;padding:15px;background:#1d2330;font-weight:600}
+#msg{margin:14px 2px;color:#ffd479;min-height:20px;font-size:14px}
+.empty{color:#8b93a6;padding:10px 2px}
+#foot{margin-top:24px;color:#59617a;font-size:12px;line-height:1.5}
+#gl{position:fixed;inset:0;width:100vw;height:100vh;display:none;background:#000;touch-action:none}
+#rot{position:fixed;inset:0;background:#000;color:#fff;display:none;align-items:center;justify-content:center;font-size:22px;text-align:center;padding:30px;z-index:5}
+</style>
+</head>
+<body>
+<div id="lib">
+  <h1>VR Viewer</h1>
+  <p class="hint">Alles bleibt auf diesem Gerät. Es wird nichts hochgeladen.</p>
+  <div id="albums"></div>
+  <button id="newAlbum">+ Neuer Ordner</button>
+  <div id="msg"></div>
+  <div id="foot"></div>
+</div>
+<input type="file" id="picker" multiple accept="image/*" hidden>
+<canvas id="gl"></canvas>
+<div id="rot">Bitte das Handy quer halten<br>und in die Brille legen.</div>
+
+<script>
+'use strict';
+const $=s=>document.querySelector(s);
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+const D2R=Math.PI/180;
+
+/* ================= Einstellungen ================= */
+const defaults={size:1,dist:1,off:0,fov:90,mode:'flat',anchor:'world',dwell:1.2,slide:0};
+let S=Object.assign({},defaults);
+try{Object.assign(S,JSON.parse(localStorage.getItem('vrv')||'{}'));}catch(e){}
+const save=()=>{try{localStorage.setItem('vrv',JSON.stringify(S));}catch(e){}};
+
+/* ================= Datenbank (nur lokal im Browser) ================= */
+let db;
+const req=r=>new Promise((res,rej)=>{r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error);});
+const st=(n,m)=>db.transaction(n,m||'readonly').objectStore(n);
+function openDB(){return new Promise((res,rej)=>{
+  const r=indexedDB.open('vrviewer',1);
+  r.onupgradeneeded=()=>{const d=r.result;
+    d.createObjectStore('albums',{keyPath:'id',autoIncrement:true});
+    const p=d.createObjectStore('photos',{keyPath:'id',autoIncrement:true});p.createIndex('album','albumId');
+    d.createObjectStore('data',{keyPath:'id'});};
+  r.onsuccess=()=>{db=r.result;res();};r.onerror=()=>rej(r.error);});}
+async function listAlbums(){
+  const a=await req(st('albums').getAll());
+  for(const x of a)x.count=await req(st('photos').index('album').count(x.id));
+  a.sort((p,q)=>p.name.localeCompare(q.name,undefined,{numeric:true}));return a;}
+async function getPhotos(albumId){
+  const p=await req(st('photos').index('album').getAll(albumId));
+  p.sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true}));return p;}
+async function addPhotos(albumId,files,onProg){
+  let i=0;
+  for(const f of files){
+    if(onProg)onProg(++i,files.length);
+    const buf=await f.arrayBuffer();
+    const id=await req(st('photos','readwrite').add({albumId,name:f.name,type:f.type||'image/jpeg',size:f.size}));
+    await req(st('data','readwrite').put({id,buf}));
+  }}
+async function deleteAlbum(id){
+  for(const p of await getPhotos(id)){await req(st('data','readwrite').delete(p.id));await req(st('photos','readwrite').delete(p.id));}
+  await req(st('albums','readwrite').delete(id));}
+
+/* ================= Bibliothek (normale Oberfläche) ================= */
+let pickFor=null;
+const msg=t=>{$('#msg').textContent=t||'';};
+async function renderLib(){
+  const al=await listAlbums();const box=$('#albums');box.innerHTML='';
+  if(!al.length)box.innerHTML='<p class="empty">Noch keine Ordner. Lege einen an und wähle deine fertigen 3D-Fotos (Full SBS) aus.</p>';
+  for(const a of al){
+    const d=document.createElement('div');d.className='card';
+    d.innerHTML='<div class="t"><b></b><span>'+a.count+(a.count==1?' Foto':' Fotos')+'</span></div><div class="b"><button class="go">▶ In VR ansehen</button><button class="add">+ Fotos</button><button class="del">Löschen</button></div>';
+    d.querySelector('b').textContent=a.name;
+    d.querySelector('.go').onclick=()=>startVR(a.id);
+    d.querySelector('.add').onclick=()=>{pickFor={id:a.id};$('#picker').click();};
+    d.querySelector('.del').onclick=async()=>{if(confirm('Ordner "'+a.name+'" und seine Fotos aus der App löschen?\n(Deine Originale bleiben erhalten.)')){await deleteAlbum(a.id);renderLib();}};
+    box.appendChild(d);}
+  try{const e=await navigator.storage.estimate();$('#foot').textContent='Gespeichert in der App: '+(e.usage/1048576).toFixed(0)+' MB · Platz laut iOS: ca. '+(e.quota/1073741824).toFixed(1)+' GB';}catch(e){}
+}
+$('#newAlbum').onclick=()=>{pickFor={name:null};$('#picker').click();};
+$('#picker').onchange=async e=>{
+  const files=[...e.target.files].filter(f=>f.type.startsWith('image/')||/\.(png|jpe?g|webp|heic)$/i.test(f.name));
+  e.target.value='';if(!files.length||!pickFor)return;
+  try{
+    let id=pickFor.id;
+    if(!id){
+      const nm=prompt('Name des Ordners?','Ordner '+new Date().toLocaleDateString('de-DE'));
+      if(!nm)return;
+      id=await req(st('albums','readwrite').add({name:nm,created:Date.now()}));
+    }
+    try{navigator.storage.persist&&navigator.storage.persist();}catch(e){}
+    await addPhotos(id,files,(i,n)=>msg('Speichere '+i+' von '+n+' …'));
+    msg(files.length+' Foto(s) gespeichert.');
+  }catch(err){msg('Fehler beim Speichern: '+(err&&err.message||err));}
+  pickFor=null;renderLib();
+};
+
+/* ================= Mathe ================= */
+const M={
+  ident(){return new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);},
+  mul(a,b){const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;}return o;},
+  persp(fy,as,n,f){const t=1/Math.tan(fy/2),o=new Float32Array(16);o[0]=t/as;o[5]=t;o[10]=(f+n)/(n-f);o[11]=-1;o[14]=2*f*n/(n-f);return o;},
+  trans(x,y,z){const o=M.ident();o[12]=x;o[13]=y;o[14]=z;return o;},
+  scale(x,y,z){const o=M.ident();o[0]=x;o[5]=y;o[10]=z;return o;},
+  rotY(a){const c=Math.cos(a),s=Math.sin(a),o=M.ident();o[0]=c;o[2]=-s;o[8]=s;o[10]=c;return o;},
+  rotX(a){const c=Math.cos(a),s=Math.sin(a),o=M.ident();o[5]=c;o[6]=s;o[9]=-s;o[10]=c;return o;},
+  fromQuat(q){const x=q[0],y=q[1],z=q[2],w=q[3],o=M.ident();
+    o[0]=1-2*(y*y+z*z);o[1]=2*(x*y+w*z);o[2]=2*(x*z-w*y);
+    o[4]=2*(x*y-w*z);o[5]=1-2*(x*x+z*z);o[6]=2*(y*z+w*x);
+    o[8]=2*(x*z+w*y);o[9]=2*(y*z-w*x);o[10]=1-2*(x*x+y*y);return o;},
+  transposeRot(a){const o=M.ident();for(let r=0;r<3;r++)for(let c=0;c<3;c++)o[c*4+r]=a[r*4+c];return o;}
+};
+const qmul=(a,b)=>[a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1],a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0],a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3],a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]];
+
+/* ================= Kopfsensor ================= */
+const ori={a:0,b:0,g:0};let gotOri=false,useMouse=false,mYaw=0,mPitch=0;
+window.addEventListener('deviceorientation',e=>{if(e.alpha==null||e.beta==null)return;ori.a=e.alpha;ori.b=e.beta;ori.g=e.gamma;gotOri=true;});
+function screenAngle(){
+  if(typeof window.orientation==='number')return window.orientation;
+  return (screen.orientation&&screen.orientation.angle)||0;}
+function headQuat(){
+  if(useMouse||!gotOri){
+    const qy=[0,Math.sin(mYaw/2),0,Math.cos(mYaw/2)],qx=[Math.sin(mPitch/2),0,0,Math.cos(mPitch/2)];return qmul(qy,qx);}
+  const x=ori.b*D2R,y=ori.a*D2R,z=-ori.g*D2R;
+  const c1=Math.cos(x/2),c2=Math.cos(y/2),c3=Math.cos(z/2),s1=Math.sin(x/2),s2=Math.sin(y/2),s3=Math.sin(z/2);
+  let q=[s1*c2*c3+c1*s2*s3,c1*s2*c3-s1*c2*s3,c1*c2*s3-s1*s2*c3,c1*c2*c3+s1*s2*s3];
+  q=qmul(q,[-Math.SQRT1_2,0,0,Math.SQRT1_2]);
+  const o=-screenAngle()*D2R;
+  return qmul(q,[0,0,Math.sin(o/2),Math.cos(o/2)]);
+}
+
+/* ================= WebGL ================= */
+const canvas=$('#gl');let gl=null,progC,progO,quad,sph180,sph360,tex=null,texAsp=1,hudTex,retTex,toastTex;
+const VS='#version 300 es\nlayout(location=0) in vec3 aPos;layout(location=1) in vec2 aUv;uniform mat4 uMVP;out vec2 vUv;void main(){vUv=aUv;gl_Position=uMVP*vec4(aPos,1.);}';
+const FSC='#version 300 es\nprecision highp float;in vec2 vUv;uniform sampler2D uTex;uniform float uSide;uniform float uOff;out vec4 o;void main(){float u=clamp(vUv.x+(uSide*2.-1.)*uOff,0.001,0.999);o=texture(uTex,vec2(u*.5+uSide*.5,vUv.y));}';
+const FSO='#version 300 es\nprecision highp float;in vec2 vUv;uniform sampler2D uTex;out vec4 o;void main(){o=texture(uTex,vUv);}';
+function mkProg(vs,fs,names){
+  const mk=(t,s)=>{const h=gl.createShader(t);gl.shaderSource(h,s);gl.compileShader(h);if(!gl.getShaderParameter(h,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(h));return h;};
+  const p=gl.createProgram();gl.attachShader(p,mk(gl.VERTEX_SHADER,vs));gl.attachShader(p,mk(gl.FRAGMENT_SHADER,fs));gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));
+  const u={};for(const n of names)u[n]=gl.getUniformLocation(p,n);return{p,u};}
+function mkGeom(v,idx){
+  const vao=gl.createVertexArray();gl.bindVertexArray(vao);
+  const vb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vb);gl.bufferData(gl.ARRAY_BUFFER,v,gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,20,0);
+  gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,2,gl.FLOAT,false,20,12);
+  const ib=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ib);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,idx,gl.STATIC_DRAW);
+  gl.bindVertexArray(null);return{vao,n:idx.length};}
+function mkSphere(lonMax,Mn,Nn,R){
+  const v=new Float32Array((Mn+1)*(Nn+1)*5),idx=new Uint16Array(Mn*Nn*6);let k=0;
+  for(let i=0;i<=Nn;i++){const vt=i/Nn,lat=(0.5-vt)*Math.PI;
+    for(let j=0;j<=Mn;j++){const u=j/Mn,lon=(u*2-1)*lonMax;
+      v[k++]=R*Math.cos(lat)*Math.sin(lon);v[k++]=R*Math.sin(lat);v[k++]=-R*Math.cos(lat)*Math.cos(lon);v[k++]=u;v[k++]=vt;}}
+  k=0;for(let i=0;i<Nn;i++)for(let j=0;j<Mn;j++){const a=i*(Mn+1)+j,b=a+Mn+1;idx[k++]=a;idx[k++]=b;idx[k++]=a+1;idx[k++]=a+1;idx[k++]=b;idx[k++]=b+1;}
+  return mkGeom(v,idx);}
+function initGL(){
+  if(gl)return true;
+  gl=canvas.getContext('webgl2',{antialias:true,alpha:false,powerPreference:'high-performance'});
+  if(!gl){msg('Dieses Gerät unterstützt WebGL2 nicht (iOS 15 oder neuer nötig).');return false;}
+  progC=mkProg(VS,FSC,['uMVP','uTex','uSide','uOff']);progO=mkProg(VS,FSO,['uMVP','uTex']);
+  quad=mkGeom(new Float32Array([-.5,.5,0,0,0,.5,.5,0,1,0,-.5,-.5,0,0,1,.5,-.5,0,1,1]),new Uint16Array([0,2,1,1,2,3]));
+  sph180=mkSphere(Math.PI/2,64,32,10);sph360=mkSphere(Math.PI,96,48,10);
+  return true;}
+function newTex(src,premul){
+  const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,!!premul);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,src);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  const ext=gl.getExtension('EXT_texture_filter_anisotropic');
+  if(ext)gl.texParameterf(gl.TEXTURE_2D,ext.TEXTURE_MAX_ANISOTROPY_EXT,Math.min(8,gl.getParameter(ext.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+  return t;}
+function reTex(t,src){gl.bindTexture(gl.TEXTURE_2D,t);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,true);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,src);gl.generateMipmap(gl.TEXTURE_2D);}
+
+/* ================= Zustand ================= */
+let active=false,centered=false,W=0,H=0,last=0;
+let albums=[],albumPos=0,photos=[],idx=0,loading=false,loadTok=0,lastSlide=0;
+let cYaw=0,cPitch=0;                 // Richtung des Bildes
+let menuOpen=false,hYaw=0,hPitch=0;  // Richtung des Menüs
+let buttons=[],hov=-1,hovT=0,fired=false,lastRep=0,hudDirty=true,ldStart=0,toastUntil=0,retKey='';
+
+/* ================= Menü-Zeichnung ================= */
+const CW=1200,CH=900,HW=1.5,HH=1.125,HD=1.1;
+const hudC=document.createElement('canvas');hudC.width=CW;hudC.height=CH;const hx=hudC.getContext('2d');
+const retC=document.createElement('canvas');retC.width=retC.height=128;const rx=retC.getContext('2d');
+const toC=document.createElement('canvas');toC.width=1024;toC.height=128;const tx=toC.getContext('2d');
+function rr(c,x,y,w,h,r){c.beginPath();c.moveTo(x+r,y);c.arcTo(x+w,y,x+w,y+h,r);c.arcTo(x+w,y+h,x,y+h,r);c.arcTo(x,y+h,x,y,r);c.arcTo(x,y,x+w,y,r);c.closePath();}
+const A={
+  size:d=>S.size=clamp(Math.round((S.size+d*0.1)*10)/10,0.2,4),
+  dist:d=>S.dist=clamp(S.dist*(d>0?1.15:1/1.15),0.3,8),
+  off:d=>S.off=clamp(Math.round((S.off+d*0.005)*1000)/1000,-0.1,0.1),
+  fov:d=>S.fov=clamp(S.fov+d*5,60,120),
+  dwell:d=>S.dwell=clamp(Math.round((S.dwell+d*0.2)*10)/10,0.6,3)};
+const changed=()=>{save();hudDirty=true;};
+function buildButtons(){
+  const B=[],sph=S.mode!=='flat';
+  const add=(x,y,w,h,label,fn,o={})=>B.push(Object.assign({x,y,w,h,label,fn},o));
+  const bw=265;let x0=40;
+  add(x0,110,bw,110,'◀ Zurück',()=>showPhoto(idx-1));
+  add(x0+(bw+20),110,bw,110,'Weiter ▶',()=>showPhoto(idx+1));
+  add(x0+2*(bw+20),110,bw,110,'Diashow: '+(S.slide?S.slide+' s':'aus'),()=>{const o=[0,4,8,15];S.slide=o[(o.indexOf(S.slide)+1)%o.length];lastSlide=performance.now();changed();});
+  add(x0+3*(bw+20),110,bw,110,'Zentrieren',()=>{recenter(false);closeMenu();});
+  const rows=[['Größe',()=>Math.round(S.size*100)+' %','size',sph],['Abstand',()=>S.dist.toFixed(2)+' m','dist',sph],
+    ['Versatz',()=>(S.off>0?'+':'')+(S.off*100).toFixed(1)+' %','off',false],['Sichtfeld',()=>Math.round(S.fov)+'°','fov',false],['Blickzeit',()=>S.dwell.toFixed(1)+' s','dwell',false]];
+  rows.forEach((r,i)=>{const y=250+i*95;
+    add(400,y,200,80,'−',()=>{A[r[2]](-1);changed();},{rep:1,dis:r[3]});
+    add(840,y,200,80,'+',()=>{A[r[2]](1);changed();},{rep:1,dis:r[3]});
+    B.push({x:40,y,w:340,h:80,label:r[0],static:1,dis:r[3]});
+    B.push({x:620,y,w:200,h:80,label:r[1](),static:1,value:1,dis:r[3]});});
+  const by=740,w5=212;
+  add(40,by,w5,100,'Modus: '+({flat:'Flach','180':'180°','360':'360°'})[S.mode],()=>{S.mode={flat:'180','180':'360','360':'flat'}[S.mode];changed();});
+  add(40+(w5+15),by,w5,100,'Anker: '+(sph?'–':(S.anchor==='world'?'Welt':'Kopf')),()=>{S.anchor=S.anchor==='world'?'head':'world';changed();},{dis:sph});
+  add(40+2*(w5+15),by,w5,100,'Ordner ▶',()=>switchAlbum(1),{dis:albums.length<2});
+  add(40+3*(w5+15),by,w5,100,'Beenden',()=>stopVR());
+  add(40+4*(w5+15),by,w5,100,'Schließen ✕',()=>closeMenu());
+  return B;}
+function drawHud(){
+  buttons=buildButtons();
+  const c=hx;c.clearRect(0,0,CW,CH);
+  c.fillStyle='rgba(12,15,22,.92)';rr(c,0,0,CW,CH,50);c.fill();
+  c.fillStyle='#fff';c.font='bold 38px -apple-system,Helvetica,Arial';c.textBaseline='middle';c.textAlign='left';
+  const al=albums[albumPos];let title=(al?al.name:'')+(photos.length?'  ·  '+(idx+1)+' / '+photos.length:'');
+  c.fillText(title,40,40);
+  c.fillStyle='#9aa3b8';c.font='30px -apple-system,Helvetica,Arial';
+  let nm=photos[idx]?photos[idx].name:'';if(loading)nm='Lade …';if(nm.length>46)nm=nm.slice(0,43)+'…';c.fillText(nm,40,82);
+  buttons.forEach((b,i)=>{
+    c.globalAlpha=b.dis?0.3:1;
+    if(!b.static){c.fillStyle=(i===hov&&!b.dis)?'rgba(70,150,255,.85)':'rgba(255,255,255,.14)';rr(c,b.x,b.y,b.w,b.h,22);c.fill();}
+    c.fillStyle='#fff';c.textAlign=b.static&&!b.value?'left':'center';
+    c.font=(b.label.length>9&&!b.static?'bold 34px':'bold '+(b.fn&&b.label.length<3?'56px':'40px'))+' -apple-system,Helvetica,Arial';
+    c.fillText(b.label,b.static&&!b.value?b.x:b.x+b.w/2,b.y+b.h/2+2);
+    c.globalAlpha=1;});
+  reTex(hudTex,hudC);hudDirty=false;}
+function drawReticle(prog,over){
+  const c=rx;c.clearRect(0,0,128,128);
+  c.strokeStyle='rgba(255,255,255,.85)';c.lineWidth=7;c.beginPath();c.arc(64,64,30,0,7);c.stroke();
+  c.fillStyle=over?'#5ab0ff':'rgba(255,255,255,.95)';c.beginPath();c.arc(64,64,9,0,7);c.fill();
+  if(prog>0){c.strokeStyle='#3aa0ff';c.lineWidth=13;c.beginPath();c.arc(64,64,48,-Math.PI/2,-Math.PI/2+Math.min(1,prog)*2*Math.PI);c.stroke();}
+  reTex(retTex,retC);}
+function toast(t,ms){
+  tx.clearRect(0,0,1024,128);tx.fillStyle='rgba(12,15,22,.85)';rr(tx,0,14,1024,100,40);tx.fill();
+  tx.fillStyle='#fff';tx.font='bold 44px -apple-system,Helvetica,Arial';tx.textAlign='center';tx.textBaseline='middle';tx.fillText(t,512,66);
+  if(gl)reTex(toastTex,toC);toastUntil=performance.now()+(ms||3500);}
+
+/* ================= Bedienung ================= */
+function openMenu(){
+  const R=M.fromQuat(headQuat()),f=[-R[8],-R[9],-R[10]];
+  hYaw=Math.atan2(-f[0],-f[2]);hPitch=clamp(Math.asin(clamp(f[1],-1,1)),-0.7,0.7);
+  menuOpen=true;hov=-1;fired=false;hudDirty=true;}
+function closeMenu(){menuOpen=false;hov=-1;fired=false;lastSlide=performance.now();}
+function activate(i){const b=buttons[i];if(b&&!b.dis&&!b.static)b.fn();hudDirty=true;}
+function onTap(){
+  if(!active)return;
+  if(!menuOpen){openMenu();return;}
+  if(hov>=0&&buttons[hov]&&!buttons[hov].dis){activate(hov);fired=true;lastRep=performance.now();}
+  else closeMenu();}
+function recenter(initial){
+  const R=M.fromQuat(headQuat()),f=[-R[8],-R[9],-R[10]];
+  cYaw=(Math.abs(f[0])+Math.abs(f[2])<1e-4)?0:Math.atan2(-f[0],-f[2]);
+  cPitch=initial?0:Math.asin(clamp(f[1],-1,1));}
+function gaze(now,f){
+  const pitch=Math.asin(clamp(f[1],-1,1));
+  if(menuOpen){
+    const Rh=M.mul(M.rotY(hYaw),M.rotX(hPitch));
+    const d=[0,1,2].map(c=>Rh[c*4]*f[0]+Rh[c*4+1]*f[1]+Rh[c*4+2]*f[2]);
+    let idxHit=-1;
+    if(d[2]<-0.01){const t=-HD/d[2],X=d[0]*t,Y=d[1]*t,px=(X/HW+.5)*CW,py=(.5-Y/HH)*CH;
+      buttons.forEach((b,i)=>{if(!b.static&&!b.dis&&px>=b.x-8&&px<=b.x+b.w+8&&py>=b.y-8&&py<=b.y+b.h+8)idxHit=i;});}
+    if(idxHit!==hov){hov=idxHit;hovT=now;fired=false;hudDirty=true;}
+    let prog=0;
+    if(hov>=0){prog=(now-hovT)/(S.dwell*1000);
+      if(!fired&&prog>=1){activate(hov);fired=true;lastRep=now;}
+      else if(fired&&buttons[hov]&&buttons[hov].rep&&now-lastRep>420){activate(hov);lastRep=now;}
+      if(fired)prog=1;}
+    return{show:true,prog,over:hov>=0};}
+  // Menü per Blick nach unten öffnen
+  if(pitch<-0.87){if(!ldStart)ldStart=now;const p=(now-ldStart)/(S.dwell*1000);if(p>=1){ldStart=0;openMenu();return{show:false,prog:0};}return{show:true,prog:p,over:false};}
+  ldStart=0;
+  return{show:pitch<-0.6,prog:0,over:false};}
+
+/* ================= Fotos laden ================= */
+async function decode(blob){
+  const bmp=await createImageBitmap(blob);let w=bmp.width,h=bmp.height;
+  const maxT=Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),8192);
+  const sc=Math.min(1,maxT/Math.max(w,h),Math.sqrt(16e6/(w*h)));
+  if(sc<1){const c=document.createElement('canvas');c.width=Math.floor(w*sc);c.height=Math.floor(h*sc);c.getContext('2d').drawImage(bmp,0,0,c.width,c.height);if(bmp.close)bmp.close();return{src:c,w:c.width,h:c.height};}
+  return{src:bmp,w,h};}
+async function showPhoto(i){
+  if(!photos.length)return;
+  idx=(i+photos.length)%photos.length;const tok=++loadTok;loading=true;hudDirty=true;lastSlide=performance.now();
+  try{
+    const rec=photos[idx],d=await req(st('data').get(rec.id));
+    const r=await decode(new Blob([d.buf],{type:rec.type}));
+    if(tok!==loadTok){if(r.src.close)r.src.close();return;}
+    if(tex)gl.deleteTexture(tex);
+    tex=newTex(r.src,false);texAsp=(r.w/2)/r.h;if(r.src.close)r.src.close();
+  }catch(e){if(tok===loadTok)toast('Foto lässt sich nicht laden',4000);}
+  if(tok===loadTok){loading=false;hudDirty=true;lastSlide=performance.now();}}
+async function switchAlbum(dir){
+  if(albums.length<2)return;albumPos=(albumPos+dir+albums.length)%albums.length;
+  photos=await getPhotos(albums[albumPos].id);idx=0;if(tex){gl.deleteTexture(tex);tex=null;}
+  hudDirty=true;showPhoto(0);}
+
+/* ================= Rendern ================= */
+function resize(){
+  const dpr=Math.min(window.devicePixelRatio||1,2),w=Math.round(innerWidth*dpr),h=Math.round(innerHeight*dpr);
+  if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}W=w;H=h;
+  $('#rot').style.display=(innerHeight>innerWidth&&gotOri)?'flex':'none';}
+function drawG(g,prog,mvp,t){
+  gl.useProgram(prog.p);gl.uniformMatrix4fv(prog.u.uMVP,false,mvp);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,t);gl.uniform1i(prog.u.uTex,0);
+  gl.bindVertexArray(g.vao);gl.drawElements(gl.TRIANGLES,g.n,gl.UNSIGNED_SHORT,0);}
+function render(Rt,ret,now){
+  gl.viewport(0,0,W,H);gl.disable(gl.DEPTH_TEST);gl.disable(gl.CULL_FACE);gl.disable(gl.BLEND);gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);
+  const sph=S.mode!=='flat',half=W>>1,proj=M.persp(S.fov*D2R,half/H,0.05,60);
+  for(let eye=0;eye<2;eye++){
+    gl.viewport(eye*half,0,half,H);
+    const e=sph?0:(eye?0.0315:-0.0315),vNR=M.trans(-e,0,0),vW=M.mul(vNR,Rt),pv=M.mul(proj,vW),pn=M.mul(proj,vNR);
+    gl.disable(gl.BLEND);
+    if(tex){
+      gl.useProgram(progC.p);gl.uniform1f(progC.u.uSide,eye);gl.uniform1f(progC.u.uOff,S.off);
+      if(!sph){
+        const tanY=Math.tan(S.fov*D2R/2),vh=2*S.dist*tanY,vw=vh*(half/H);
+        const w=Math.min(vw,vh*texAsp)*S.size,h=w/texAsp;
+        let mdl=M.mul(M.trans(0,0,-S.dist),M.scale(w,h,1));
+        if(S.anchor==='world')mdl=M.mul(M.mul(M.rotY(cYaw),M.rotX(cPitch)),mdl);
+        drawG(quad,progC,M.mul(S.anchor==='world'?pv:pn,mdl),tex);
+      }else drawG(S.mode==='180'?sph180:sph360,progC,M.mul(pv,M.rotY(cYaw)),tex);
+    }
+    gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+    if(menuOpen){const m=M.mul(M.mul(M.rotY(hYaw),M.rotX(hPitch)),M.mul(M.trans(0,0,-HD),M.scale(HW,HH,1)));drawG(quad,progO,M.mul(pv,m),hudTex);}
+    if(ret.show)drawG(quad,progO,M.mul(pn,M.mul(M.trans(0,0,-HD),M.scale(0.09,0.09,1))),retTex);
+    if(now<toastUntil)drawG(quad,progO,M.mul(pn,M.mul(M.trans(0,-0.38,-HD),M.scale(1.0,0.125,1))),toastTex);
+  }}
+function frame(now){requestAnimationFrame(frame);step(now);}
+function step(now){
+  if(!active||!gl)return;
+  resize();
+  const q=headQuat(),R=M.fromQuat(q),Rt=M.transposeRot(R),f=[-R[8],-R[9],-R[10]];
+  if(!centered&&(gotOri||useMouse)){recenter(true);centered=true;}
+  const ret=gaze(now,f);
+  if(hudDirty&&menuOpen)drawHud();
+  const key=ret.show?(Math.round(ret.prog*40)+'|'+ret.over):'';
+  if(ret.show&&key!==retKey){drawReticle(ret.prog,ret.over);}retKey=key;
+  if(S.slide>0&&!menuOpen&&!loading&&photos.length>1&&now-lastSlide>S.slide*1000)showPhoto(idx+1);
+  render(Rt,ret,now);}
+requestAnimationFrame(frame);
+
+/* ================= Start / Ende ================= */
+let wl=null;
+async function lockScreen(){try{wl=await navigator.wakeLock.request('screen');}catch(e){}}
+document.addEventListener('visibilitychange',()=>{if(active&&document.visibilityState==='visible')lockScreen();});
+async function startVR(albumId){
+  let perm='granted';
+  try{if(typeof DeviceOrientationEvent!=='undefined'&&typeof DeviceOrientationEvent.requestPermission==='function')perm=await DeviceOrientationEvent.requestPermission();}catch(e){perm='denied';}
+  if(perm!=='granted'){msg('Bewegungssensor nicht erlaubt. iPhone: Einstellungen → Apps → Safari → „Bewegung & Ausrichtung“ aktivieren und die Seite neu laden.');if('ontouchstart' in window)return;}
+  if(!initGL())return;
+  albums=await listAlbums();albumPos=Math.max(0,albums.findIndex(a=>a.id===albumId));
+  photos=await getPhotos(albums[albumPos].id);
+  if(!photos.length){msg('Dieser Ordner ist leer.');return;}
+  if(!hudTex){hudTex=newTex(hudC,true);retTex=newTex(retC,true);toastTex=newTex(toC,true);}
+  $('#lib').style.display='none';canvas.style.display='block';
+  active=true;centered=false;menuOpen=false;idx=0;hudDirty=true;
+  try{const el=document.documentElement;const p=(el.requestFullscreen||el.webkitRequestFullscreen||(()=>0)).call(el);if(p&&p.catch)p.catch(()=>{});}catch(e){}
+  lockScreen();
+  toast('Menü: Taste drücken oder nach unten schauen',4500);
+  showPhoto(0);}
+function stopVR(){
+  active=false;menuOpen=false;canvas.style.display='none';$('#rot').style.display='none';$('#lib').style.display='block';
+  try{if(document.fullscreenElement)document.exitFullscreen();}catch(e){}
+  try{if(wl)wl.release();}catch(e){}
+  renderLib();}
+
+/* ================= Eingabe ================= */
+let pd=null;
+canvas.addEventListener('pointerdown',e=>{pd={x:e.clientX,y:e.clientY,moved:false};canvas.setPointerCapture(e.pointerId);});
+canvas.addEventListener('pointermove',e=>{
+  if(!pd)return;const dx=e.clientX-pd.x,dy=e.clientY-pd.y;
+  if(e.pointerType==='mouse'){useMouse=true;if(Math.abs(dx)+Math.abs(dy)>0){mYaw+=dx*0.005;mPitch=clamp(mPitch+dy*0.005,-1.5,1.5);pd.x=e.clientX;pd.y=e.clientY;pd.moved=pd.moved||Math.abs(dx)+Math.abs(dy)>2;}}});
+canvas.addEventListener('pointerup',()=>{if(pd&&!pd.moved)onTap();pd=null;});
+canvas.addEventListener('contextmenu',e=>e.preventDefault());
+document.addEventListener('touchmove',e=>{if(active)e.preventDefault();},{passive:false});
+window.addEventListener('keydown',e=>{if(!active)return;
+  if(e.key==='ArrowRight')showPhoto(idx+1);else if(e.key==='ArrowLeft')showPhoto(idx-1);
+  else if(e.key===' ')onTap();else if(e.key==='c')recenter(false);else if(e.key==='Escape')stopVR();});
+
+/* ================= Start ================= */
+(async()=>{
+  try{await openDB();await renderLib();}catch(e){msg('Speicher nicht verfügbar: '+(e&&e.message||e));}
+  if('serviceWorker' in navigator&&location.protocol!=='file:')navigator.serviceWorker.register('sw.js').catch(()=>{});
+  window.__app={step,req,st,addPhotos,listAlbums,renderLib,startVR,get S(){return S;},get state(){return{active,idx,n:photos.length,menuOpen,hov,gotOri,useMouse,loading,cYaw,cPitch};},set mouse(v){useMouse=v;},look(y,p){useMouse=true;mYaw=y;mPitch=p;},tap:onTap,
+    async importUrl(name,urls){const files=[];for(const u of urls){const b=await (await fetch(u)).blob();files.push(new File([b],u.split('/').pop(),{type:b.type}));}
+      const id=await req(st('albums','readwrite').add({name,created:Date.now()}));await addPhotos(id,files);await renderLib();return id;}};
+})();
+</script>
+</body>
+</html>
