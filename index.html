@@ -215,8 +215,10 @@ function ensureFBO(w,h){
 function getSph180(){
   const ang=S.angle,key=ang+'|'+texAsp.toFixed(3);
   if(key!==sphKey){sphKey=key;
-    const lon=(ang>=180?90:ang/2)*D2R,lat=(ang>=180?90:Math.min(90,ang/texAsp/2))*D2R;
-    sph180=mkSphere(lon,lat,64,32,10);}
+    // 180° = volle Halbkugel wie früher. Darunter: Seitenverhältnis bleibt erhalten, die LÄNGERE Bildseite bekommt den Winkel.
+    let wA=180,hA=180;
+    if(ang<180){if(texAsp>=1){wA=ang;hA=ang/texAsp;}else{hA=ang;wA=ang*texAsp;}}
+    sph180=mkSphere(wA/2*D2R,hA/2*D2R,64,32,10);}
   return sph180;}
 
 /* ================= Zustand ================= */
