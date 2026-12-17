@@ -53,7 +53,7 @@ const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
 const D2R=Math.PI/180;
 
 /* ================= Einstellungen ================= */
-const defaults={size:1,dist:1,off:0,fov:90,mode:'flat',anchor:'world',dwell:1.2,slide:0};
+const defaults={size:1,dist:1,off:0,fov:70,mode:'flat',anchor:'world',dwell:1.2,slide:0};
 let S=Object.assign({},defaults);
 try{Object.assign(S,JSON.parse(localStorage.getItem('vrv')||'{}'));}catch(e){}
 const save=()=>{try{localStorage.setItem('vrv',JSON.stringify(S));}catch(e){}};
@@ -228,7 +228,7 @@ function buildButtons(){
   add(x0,110,bw,110,'◀ Zurück',()=>showPhoto(idx-1));
   add(x0+(bw+20),110,bw,110,'Weiter ▶',()=>showPhoto(idx+1));
   add(x0+2*(bw+20),110,bw,110,'Diashow: '+(S.slide?S.slide+' s':'aus'),()=>{const o=[0,4,8,15];S.slide=o[(o.indexOf(S.slide)+1)%o.length];lastSlide=performance.now();changed();});
-  add(x0+3*(bw+20),110,bw,110,'Zentrieren',()=>{recenter(false);closeMenu();});
+  add(x0+3*(bw+20),110,bw,110,'Zentrieren (3 s)',()=>{closeMenu();startCountdown(3);});
   const rows=[['Größe',()=>Math.round(S.size*100)+' %','size',sph],['Abstand',()=>S.dist.toFixed(2)+' m','dist',sph],
     ['Versatz',()=>(S.off>0?'+':'')+(S.off*100).toFixed(1)+' %','off',false],['Sichtfeld',()=>Math.round(S.fov)+'°','fov',false],['Blickzeit',()=>S.dwell.toFixed(1)+' s','dwell',false]];
   rows.forEach((r,i)=>{const y=250+i*95;
@@ -283,6 +283,12 @@ function onTap(){
   if(!menuOpen){openMenu();return;}
   if(hov>=0&&buttons[hov]&&!buttons[hov].dis){activate(hov);fired=true;lastRep=performance.now();}
   else closeMenu();}
+let cdTimer=null;
+function startCountdown(sec){
+  clearInterval(cdTimer);let n=sec;toast('Zentriere in '+n+' …',1100);
+  cdTimer=setInterval(()=>{n--;
+    if(n>0)toast('Zentriere in '+n+' …',1100);
+    else{clearInterval(cdTimer);recenter(false);toast('Zentriert ✓',1500);}},1000);}
 function recenter(initial){
   const R=M.fromQuat(headQuat()),f=[-R[8],-R[9],-R[10]];
   cYaw=(Math.abs(f[0])+Math.abs(f[2])<1e-4)?0:Math.atan2(-f[0],-f[2]);
@@ -400,12 +406,19 @@ function stopVR(){
   renderLib();}
 
 /* ================= Eingabe ================= */
-let pd=null;
-canvas.addEventListener('pointerdown',e=>{pd={x:e.clientX,y:e.clientY,moved:false};canvas.setPointerCapture(e.pointerId);});
+let pd=null,holdT=null,hintT=null;
+const endHold=()=>{clearTimeout(holdT);clearTimeout(hintT);};
+canvas.addEventListener('pointerdown',e=>{
+  pd={x:e.clientX,y:e.clientY,moved:false,held:false};canvas.setPointerCapture(e.pointerId);
+  endHold();
+  // Taste gedrückt halten: nach 2 s wird das Bild auf den aktuellen Blick zentriert
+  hintT=setTimeout(()=>{if(pd&&!pd.moved&&!pd.held)toast('Halten zum Zentrieren …',1500);},600);
+  holdT=setTimeout(()=>{if(pd&&!pd.moved){pd.held=true;recenter(false);toast('Zentriert ✓',1500);}},2000);});
+canvas.addEventListener('pointercancel',()=>{endHold();pd=null;});
 canvas.addEventListener('pointermove',e=>{
   if(!pd)return;const dx=e.clientX-pd.x,dy=e.clientY-pd.y;
   if(e.pointerType==='mouse'){useMouse=true;if(Math.abs(dx)+Math.abs(dy)>0){mYaw+=dx*0.005;mPitch=clamp(mPitch+dy*0.005,-1.5,1.5);pd.x=e.clientX;pd.y=e.clientY;pd.moved=pd.moved||Math.abs(dx)+Math.abs(dy)>2;}}});
-canvas.addEventListener('pointerup',()=>{if(pd&&!pd.moved)onTap();pd=null;});
+canvas.addEventListener('pointerup',()=>{endHold();if(pd&&!pd.moved&&!pd.held)onTap();pd=null;});
 canvas.addEventListener('contextmenu',e=>e.preventDefault());
 document.addEventListener('touchmove',e=>{if(active)e.preventDefault();},{passive:false});
 window.addEventListener('keydown',e=>{if(!active)return;
